@@ -10796,9 +10796,11 @@ version = "2.12.1"
 dependencies = [
  "alloy-primitives",
  "clap",
+ "codspeed-criterion-compat",
  "derive_more",
  "fixed-map",
  "insta",
+ "memmap2",
  "reth-nippy-jar",
  "reth-stages-types",
  "serde",

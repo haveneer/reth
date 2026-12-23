@@ -95,15 +95,15 @@ mod tests {
     use assert_matches::assert_matches;
     use rand::seq::SliceRandom;
     use reth_db::{
-        models::{AccountBeforeTx, StorageBeforeTx},
+        models::{AccountBeforeTx, BlockNumberAddress, StorageBeforeTx},
         test_utils::create_test_static_files_dir,
     };
     use reth_db_api::{transaction::DbTxMut, CanonicalHeaders, HeaderNumbers, Headers};
     use reth_ethereum_primitives::{EthPrimitives, Receipt, TransactionSigned};
     use reth_nippy_jar::NippyJarError;
-    use reth_primitives_traits::Account;
+    use reth_primitives_traits::{Account, StorageEntry};
     use reth_static_file_types::{
-        find_fixed_range, SegmentRangeInclusive, DEFAULT_BLOCKS_PER_STATIC_FILE,
+        find_fixed_range, ChangesetOffset, SegmentRangeInclusive, DEFAULT_BLOCKS_PER_STATIC_FILE,
     };
     use reth_storage_api::{
         BlockHashReader, ChangeSetReader, ReceiptProvider, StorageChangeSetReader,
@@ -1518,6 +1518,205 @@ mod tests {
             }
             assert_eq!(provider.header_by_number(1).unwrap(), None);
             assert_eq!(provider.block_hash(1).unwrap(), None);
+        }
+    }
+
+    /// The changesets a test writes for `block`: `salt` tells apart the ones written again after
+    /// an unwind, and the number of changes varies so that offsets do.
+    fn test_account_changeset(block: u64, salt: u8) -> Vec<AccountBeforeTx> {
+        (0..(block + u64::from(salt)) % 4 + 1)
+            .map(|i| {
+                let mut address = Address::ZERO;
+                address.0[0] = block as u8;
+                address.0[1] = i as u8;
+                address.0[2] = salt;
+                AccountBeforeTx { address, info: None }
+            })
+            .collect()
+    }
+
+    fn test_storage_changeset(block: u64, salt: u8) -> Vec<StorageBeforeTx> {
+        (0..(block + u64::from(salt)) % 3 + 1)
+            .map(|i| StorageBeforeTx {
+                address: Address::with_last_byte(block as u8),
+                key: B256::with_last_byte(i as u8),
+                value: U256::from(block * 1000 + i + u64::from(salt) * 100_000),
+            })
+            .collect()
+    }
+
+    /// Appends the test changesets of `blocks` to `segment` and commits them.
+    fn append_test_changesets(
+        provider: &StaticFileProvider<EthPrimitives>,
+        segment: StaticFileSegment,
+        blocks: Range<u64>,
+        salt: u8,
+    ) {
+        let mut writer = provider.latest_writer(segment).unwrap();
+        for block in blocks {
+            match segment {
+                StaticFileSegment::AccountChangeSets => {
+                    writer.append_account_changeset(test_account_changeset(block, salt), block)
+                }
+                StaticFileSegment::StorageChangeSets => {
+                    writer.append_storage_changeset(test_storage_changeset(block, salt), block)
+                }
+                _ => unreachable!("not a changeset segment"),
+            }
+            .unwrap();
+        }
+        writer.commit().unwrap();
+    }
+
+    /// Checks every changeset of `segment` in `blocks` (and one block on each side) against
+    /// `salt_of`, which gives the salt a block was last written with, or `None` if it has no
+    /// changeset, and checks the offsets of every file of the segment.
+    fn assert_test_changesets(
+        provider: &StaticFileProvider<EthPrimitives>,
+        segment: StaticFileSegment,
+        blocks: Range<u64>,
+        salt_of: impl Fn(u64) -> Option<u8>,
+    ) {
+        for block in blocks.start.saturating_sub(1)..=blocks.end {
+            let salt = blocks.contains(&block).then(|| salt_of(block)).flatten();
+            match segment {
+                StaticFileSegment::AccountChangeSets => assert_eq!(
+                    provider.account_block_changeset(block).unwrap(),
+                    salt.map(|salt| test_account_changeset(block, salt)).unwrap_or_default(),
+                    "account changeset of block {block}"
+                ),
+                StaticFileSegment::StorageChangeSets => {
+                    let expected: Vec<_> = salt
+                        .map(|salt| {
+                            test_storage_changeset(block, salt)
+                                .into_iter()
+                                .map(|change| {
+                                    (
+                                        BlockNumberAddress((block, change.address)),
+                                        StorageEntry { key: change.key, value: change.value },
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    assert_eq!(
+                        provider.storage_changeset(block).unwrap(),
+                        expected,
+                        "storage changeset of block {block}"
+                    );
+                }
+                _ => unreachable!("not a changeset segment"),
+            }
+        }
+
+        // Every file's offsets, whole, as `read_changeset_offsets` returns them.
+        let mut block = blocks.start;
+        while block < blocks.end {
+            let jar = provider.get_segment_provider_for_block(segment, block, None).unwrap();
+            let range = jar.user_header().block_range().unwrap();
+            let mut offset = 0;
+            let expected = (range.start()..=range.end())
+                .map(|block| {
+                    let num_changes = match (segment, salt_of(block)) {
+                        (_, None) => 0,
+                        (StaticFileSegment::AccountChangeSets, Some(salt)) => {
+                            test_account_changeset(block, salt).len()
+                        }
+                        (_, Some(salt)) => test_storage_changeset(block, salt).len(),
+                    } as u64;
+                    offset += num_changes;
+                    ChangesetOffset::new(offset - num_changes, num_changes)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                jar.read_changeset_offsets().unwrap(),
+                Some(expected),
+                "offsets of the file of block {block}"
+            );
+            block = range.end() + 1;
+        }
+    }
+
+    /// A segment's offsets after an unwind into one of its earlier files and new blocks written
+    /// over the unwound ones: the provider that wrote them, a read-only provider that had mapped
+    /// the files before and re-indexed since, and a new one all read the new offsets.
+    #[test]
+    fn test_changeset_offsets_after_unwind_into_earlier_file() {
+        for segment in [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
+        {
+            let (static_dir, _) = create_test_static_files_dir();
+            let blocks_per_file = 10;
+            let rw: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_write(&static_dir)
+                    .with_blocks_per_file(blocks_per_file)
+                    .build()
+                    .unwrap();
+            let ro = || -> StaticFileProvider<EthPrimitives> {
+                StaticFileProviderBuilder::read_only(&static_dir)
+                    .with_blocks_per_file(blocks_per_file)
+                    .build()
+                    .unwrap()
+            };
+
+            // Four files, the last one partial.
+            append_test_changesets(&rw, segment, 0..35, 0);
+            let before = ro();
+            assert_test_changesets(&rw, segment, 0..35, |_| Some(0));
+            assert_test_changesets(&before, segment, 0..35, |_| Some(0));
+
+            // Unwind into the first file, then write its last blocks and the later files again.
+            {
+                let mut writer = rw.latest_writer(segment).unwrap();
+                match segment {
+                    StaticFileSegment::AccountChangeSets => {
+                        writer.prune_account_changesets(5).unwrap()
+                    }
+                    _ => writer.prune_storage_changesets(5).unwrap(),
+                }
+                writer.commit().unwrap();
+            }
+            assert_test_changesets(&rw, segment, 0..6, |_| Some(0));
+            append_test_changesets(&rw, segment, 6..32, 1);
+
+            let salt_of = |block| Some(u8::from(block > 5));
+            assert_test_changesets(&rw, segment, 0..32, salt_of);
+            before.initialize_index().unwrap();
+            assert_test_changesets(&before, segment, 0..32, salt_of);
+            assert_test_changesets(&ro(), segment, 0..32, salt_of);
+        }
+    }
+
+    /// The first file of a chain whose genesis is not at a file boundary starts at the genesis
+    /// block: its offsets are indexed from there.
+    #[test]
+    fn test_changeset_offsets_with_non_zero_genesis() {
+        for segment in [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
+        {
+            let (static_dir, _) = create_test_static_files_dir();
+            let blocks_per_file = 10;
+            let genesis = 15;
+            {
+                let rw: StaticFileProvider<EthPrimitives> =
+                    StaticFileProviderBuilder::read_write(&static_dir)
+                        .with_blocks_per_file(blocks_per_file)
+                        .build()
+                        .unwrap();
+                let mut writer = rw.get_writer(genesis, segment).unwrap();
+                writer.user_header_mut().set_expected_block_start(genesis);
+                drop(writer);
+                append_test_changesets(&rw, segment, genesis..38, 0);
+                assert_test_changesets(&rw, segment, genesis..38, |_| Some(0));
+            }
+
+            let ro: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_only(&static_dir)
+                    .with_blocks_per_file(blocks_per_file)
+                    .build()
+                    .unwrap();
+            assert_test_changesets(&ro, segment, genesis..38, |_| Some(0));
+            let first = ro.get_segment_provider_for_block(segment, genesis, None).unwrap();
+            assert_eq!(first.user_header().changeset_offsets_len(), 5);
+            assert_eq!(first.read_changeset_offset(genesis - 1).unwrap(), None);
         }
     }
 }

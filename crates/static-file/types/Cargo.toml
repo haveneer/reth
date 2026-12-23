@@ -22,11 +22,15 @@ serde = { workspace = true, features = ["alloc", "derive"] }
 reth-stages-types.workspace = true
 strum = { workspace = true, features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+memmap2 = { workspace = true, optional = true }
+
 [dev-dependencies]
 reth-nippy-jar.workspace = true
 serde_json.workspace = true
 insta.workspace = true
 tempfile.workspace = true
+criterion.workspace = true
 
 [features]
 default = ["std"]
@@ -40,5 +44,11 @@ std = [
     "fixed-map/std",
     "dep:tracing",
     "tracing?/std",
+    "dep:memmap2",
 ]
 clap = ["dep:clap"]
+
+[[bench]]
+name = "changeset_offsets"
+required-features = ["std"]
+harness = false

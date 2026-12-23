@@ -4,10 +4,10 @@
 //! The file format is fixed-width 16-byte records: `[offset: u64 LE][num_changes: u64 LE]`.
 
 use crate::ChangesetOffset;
+use memmap2::Mmap;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::FileExt,
     path::Path,
 };
 
@@ -176,10 +176,23 @@ impl ChangesetOffsetWriter {
 }
 
 /// Reader for changeset offsets with O(1) random access.
+///
+/// The sidecar is memory-mapped when the reader opens it, as `NippyJar` maps its data and
+/// offsets files: a lookup is a copy out of the page cache, with no system call, so lookups from
+/// many threads do not contend in the kernel. Opening maps the file without reading it.
+///
+/// Reads are bounded by the committed length given to [`Self::new`], not by the file's size:
+/// records appended after it (uncommitted, or committed after the reader opened) are not seen.
+/// Like `NippyJar`'s mapped files, the sidecar must not be truncated below that length while
+/// the reader is alive: reth truncates a pruned sidecar only after the readers of its previous
+/// header are gone (see `StaticFileProviderRW::commit`). A record inside the committed length but
+/// past the end of the mapped file (a damaged sidecar) is an [`io::ErrorKind::UnexpectedEof`]
+/// error, as a positional read of it would be.
 #[derive(Debug)]
 pub struct ChangesetOffsetReader {
-    file: File,
-    /// Cached file length in records.
+    /// The sidecar's bytes, mapped when the reader was opened.
+    mmap: Mmap,
+    /// Number of committed records, from the segment header.
     len: u64,
 }
 
@@ -187,13 +200,40 @@ impl ChangesetOffsetReader {
     /// Record size in bytes.
     const RECORD_SIZE: usize = 16;
 
-    /// Opens the changeset offset file for reading with an explicit length.
+    /// Opens and maps the changeset offset file for reading with an explicit length.
     ///
     /// The `len` parameter (from header metadata) bounds the reader - any records
     /// beyond this length are ignored. This ensures we only read committed data.
     pub fn new(path: impl AsRef<Path>, len: u64) -> io::Result<Self> {
         let file = File::open(path)?;
-        Ok(Self { file, len })
+        // SAFETY: the file is opened read-only, and reth writes a sidecar only past the committed
+        // records a reader is bounded by, and truncates it only once the readers of the previous
+        // header are gone. This is the contract `NippyJar` relies on for its mapped files.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Ok(Self { mmap, len })
+    }
+
+    /// Decodes the record at `block_index`, which must be below `self.len`.
+    fn record(&self, block_index: u64) -> io::Result<ChangesetOffset> {
+        let bytes = usize::try_from(block_index)
+            .ok()
+            .and_then(|index| index.checked_mul(Self::RECORD_SIZE))
+            .and_then(|start| self.mmap.get(start..start.checked_add(Self::RECORD_SIZE)?))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "changeset offset record {block_index} is past the end of the sidecar \
+                         ({} bytes)",
+                        self.mmap.len()
+                    ),
+                )
+            })?;
+        let (offset, num_changes) = bytes.split_at(8);
+        Ok(ChangesetOffset::new(
+            u64::from_le_bytes(offset.try_into().expect("8 bytes")),
+            u64::from_le_bytes(num_changes.try_into().expect("8 bytes")),
+        ))
     }
 
     /// Reads a single changeset offset by block index.
@@ -202,15 +242,7 @@ impl ChangesetOffsetReader {
         if block_index >= self.len {
             return Ok(None);
         }
-
-        let byte_pos = block_index * Self::RECORD_SIZE as u64;
-        let mut buf = [0u8; Self::RECORD_SIZE];
-        self.file.read_exact_at(&mut buf, byte_pos)?;
-
-        let offset = u64::from_le_bytes(buf[..8].try_into().unwrap());
-        let num_changes = u64::from_le_bytes(buf[8..].try_into().unwrap());
-
-        Ok(Some(ChangesetOffset::new(offset, num_changes)))
+        self.record(block_index).map(Some)
     }
 
     /// Reads a range of changeset offsets.
@@ -219,22 +251,7 @@ impl ChangesetOffsetReader {
         if start >= end {
             return Ok(Vec::new());
         }
-
-        let count = (end - start) as usize;
-        let byte_pos = start * Self::RECORD_SIZE as u64;
-
-        let mut result = Vec::with_capacity(count);
-        let mut buf = [0u8; Self::RECORD_SIZE];
-
-        for i in 0..count {
-            let pos = byte_pos + (i as u64) * Self::RECORD_SIZE as u64;
-            self.file.read_exact_at(&mut buf, pos)?;
-            let offset = u64::from_le_bytes(buf[..8].try_into().unwrap());
-            let num_changes = u64::from_le_bytes(buf[8..].try_into().unwrap());
-            result.push(ChangesetOffset::new(offset, num_changes));
-        }
-
-        Ok(result)
+        (start..end).map(|block_index| self.record(block_index)).collect()
     }
 
     /// Returns the number of valid records.
@@ -452,5 +469,94 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_reader_ignores_records_appended_after_it_opened() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.csoff");
+
+        let mut writer = ChangesetOffsetWriter::new(&path, 0).unwrap();
+        writer.append(&ChangesetOffset::new(0, 2)).unwrap();
+        writer.append(&ChangesetOffset::new(2, 1)).unwrap();
+        writer.sync().unwrap();
+
+        let reader = ChangesetOffsetReader::new(&path, 2).unwrap();
+
+        // The next block, appended and synced before its header would commit it.
+        writer.append(&ChangesetOffset::new(3, 4)).unwrap();
+        writer.sync().unwrap();
+
+        assert_eq!(reader.get(1).unwrap(), Some(ChangesetOffset::new(2, 1)));
+        assert_eq!(reader.get(2).unwrap(), None);
+        assert_eq!(
+            reader.get_range(0, 3).unwrap(),
+            vec![ChangesetOffset::new(0, 2), ChangesetOffset::new(2, 1)]
+        );
+
+        // A reader opened with the new committed length sees it.
+        let reader = ChangesetOffsetReader::new(&path, 3).unwrap();
+        assert_eq!(reader.get(2).unwrap(), Some(ChangesetOffset::new(3, 4)));
+    }
+
+    #[test]
+    fn test_reader_record_past_end_of_sidecar_is_an_error() {
+        // A damaged sidecar holding fewer records than the header commits: the missing records
+        // are an error, not a panic and not `None`.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.csoff");
+        {
+            let mut writer = ChangesetOffsetWriter::new(&path, 0).unwrap();
+            writer.append(&ChangesetOffset::new(7, 3)).unwrap();
+            writer.sync().unwrap();
+        }
+        // Half of a second record.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&10u64.to_le_bytes())
+            .unwrap();
+
+        let reader = ChangesetOffsetReader::new(&path, 3).unwrap();
+        assert_eq!(reader.get(0).unwrap(), Some(ChangesetOffset::new(7, 3)));
+        assert_eq!(reader.get(1).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(reader.get(2).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(reader.get(3).unwrap(), None);
+        assert_eq!(reader.get(u64::MAX).unwrap(), None);
+        assert_eq!(reader.get_range(0, 3).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(reader.get_range(0, 1).unwrap(), vec![ChangesetOffset::new(7, 3)]);
+    }
+
+    #[test]
+    fn test_reader_of_empty_sidecar() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.csoff");
+        drop(ChangesetOffsetWriter::new(&path, 0).unwrap());
+
+        let reader = ChangesetOffsetReader::new(&path, 0).unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(reader.get(0).unwrap(), None);
+        assert_eq!(reader.get_range(0, 10).unwrap(), Vec::new());
+
+        // A header that commits records the empty file lacks.
+        let reader = ChangesetOffsetReader::new(&path, 1).unwrap();
+        assert_eq!(reader.get(0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn test_reader_decodes_little_endian_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.csoff");
+        let mut bytes = Vec::new();
+        for (offset, num_changes) in [(0x0102_0304_0506_0708u64, 1u64), (u64::MAX, 0x10)] {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            bytes.extend_from_slice(&num_changes.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let reader = ChangesetOffsetReader::new(&path, 2).unwrap();
+        assert_eq!(reader.get(0).unwrap(), Some(ChangesetOffset::new(0x0102_0304_0506_0708, 1)));
+        assert_eq!(reader.get(1).unwrap(), Some(ChangesetOffset::new(u64::MAX, 0x10)));
     }
 }
