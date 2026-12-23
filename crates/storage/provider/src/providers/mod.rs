@@ -9,8 +9,10 @@ pub use database::*;
 
 mod static_file;
 pub use static_file::{
-    StaticFileAccess, StaticFileJarProvider, StaticFileProvider, StaticFileProviderBuilder,
-    StaticFileProviderRW, StaticFileProviderRWRefMut, StaticFileWriteCtx, StaticFileWriter,
+    cached_changeset_offset_reads, count_cached_changeset_offset_reads,
+    set_cache_changeset_offsets, StaticFileAccess, StaticFileJarProvider, StaticFileProvider,
+    StaticFileProviderBuilder, StaticFileProviderRW, StaticFileProviderRWRefMut,
+    StaticFileWriteCtx, StaticFileWriter,
 };
 
 mod state;

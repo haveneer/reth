@@ -16,9 +16,117 @@ mod metrics;
 mod writer_tests;
 
 use reth_nippy_jar::NippyJar;
-use reth_static_file_types::{ChangesetOffsetReader, SegmentHeader, StaticFileSegment};
+use reth_static_file_types::{
+    ChangesetOffset, ChangesetOffsetReader, SegmentHeader, SegmentRangeInclusive, StaticFileSegment,
+};
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
-use std::{io, ops::Deref, sync::Arc};
+use std::{
+    fs::File,
+    io,
+    ops::Deref,
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+/// Whether jars keep a finalized, buried change-based segment's changeset offsets in memory.
+///
+/// Off by default: every history lookup then reads its block's offset from the segment's
+/// `.csoff` sidecar with one 16-byte `pread`. On, the offsets of a segment that can no longer
+/// change are read once, when its jar loads (16 bytes a block), and served from memory.
+static CACHE_CHANGESET_OFFSETS: AtomicBool = AtomicBool::new(false);
+/// Whether changeset offsets served from memory are counted (off: a lookup writes no shared
+/// counter).
+static COUNT_CACHED_READS: AtomicBool = AtomicBool::new(false);
+/// Changeset offsets served from memory while counting is on.
+static CACHED_CHANGESET_OFFSET_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets whether jars loaded from now on keep their segment's changeset offsets in memory, when
+/// the segment is finalized and buried.
+///
+/// Process-wide: it applies to the jars of every static file provider loaded after the call;
+/// jars already loaded keep their choice.
+///
+/// The offsets of a buried segment change only if it is unwound. A reader that holds such a jar
+/// while another process unwinds into that segment (e.g. `reth stage unwind`) keeps the old
+/// offsets until its provider reloads the jar.
+pub fn set_cache_changeset_offsets(on: bool) {
+    CACHE_CHANGESET_OFFSETS.store(on, Ordering::Relaxed);
+}
+
+/// Sets whether changeset offsets served from memory are counted from now on (tests,
+/// diagnostics).
+pub fn count_cached_changeset_offset_reads(on: bool) {
+    COUNT_CACHED_READS.store(on, Ordering::Relaxed);
+}
+
+/// Returns how many changeset offsets were served from memory while counting was on.
+pub fn cached_changeset_offset_reads() -> u64 {
+    CACHED_CHANGESET_OFFSET_READS.load(Ordering::Relaxed)
+}
+
+/// Counts one changeset offset served from memory, if counting is on.
+fn note_cached_read() {
+    if COUNT_CACHED_READS.load(Ordering::Relaxed) {
+        CACHED_CHANGESET_OFFSET_READS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether every block of the segment's fixed range is written.
+///
+/// Its committed `.csoff` records (append-only, bounded by the header's length) change again
+/// only if the segment is unwound or healed.
+fn is_finalized(header: &SegmentHeader) -> bool {
+    header.block_end() == Some(header.expected_block_end())
+}
+
+/// Whether the segment two fixed ranges after `header`'s exists next to `data_path`.
+///
+/// The tip is then at least one whole segment past this one, deeper than any reorg a running
+/// node unwinds, so only an operator's unwind can still rewrite this segment's `.csoff`.
+///
+/// A first segment whose expected range starts at a non-zero genesis block is shorter than its
+/// fixed range: the later file is then not found, and the segment keeps its `pread`s.
+fn is_buried(header: &SegmentHeader, data_path: &Path) -> bool {
+    let range = header.expected_block_range();
+    let len = range.end() - range.start() + 1;
+    let Some(start) = range.end().checked_add(len + 1) else { return false };
+    let later = SegmentRangeInclusive::new(start, start + len - 1);
+    let name = header.segment().filename(&later);
+    data_path.parent().is_some_and(|dir| dir.join(name).exists())
+}
+
+/// Reads the `len` records of the `.csoff` at `path` in one call, decoded as
+/// [`ChangesetOffsetReader::get`] decodes them.
+///
+/// Returns `None`, and the jar keeps its `pread`s, unless the file holds exactly `len` records:
+/// a longer one has uncommitted appends (or a deferred truncation) pending, a shorter one is
+/// damaged or being healed.
+fn load_changeset_offsets(path: &Path, len: u64) -> Option<Box<[ChangesetOffset]>> {
+    const RECORD_SIZE: u64 = 16;
+    let size = len.checked_mul(RECORD_SIZE)?;
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() != size {
+        return None;
+    }
+    let mut bytes = vec![0u8; usize::try_from(size).ok()?];
+    file.read_exact_at(&mut bytes, 0).ok()?;
+    let (records, _) = bytes.as_chunks::<{ RECORD_SIZE as usize }>();
+    let offsets = records
+        .iter()
+        .map(|record| {
+            let (offset, num_changes) = record.split_at(8);
+            ChangesetOffset::new(
+                u64::from_le_bytes(offset.try_into().expect("8 bytes")),
+                u64::from_le_bytes(num_changes.try_into().expect("8 bytes")),
+            )
+        })
+        .collect();
+    Some(offsets)
+}
 
 /// Alias type for each specific `NippyJar`.
 type LoadedJarRef<'a> =
@@ -30,6 +138,9 @@ pub struct LoadedJar {
     jar: NippyJar<SegmentHeader>,
     mmap_handle: Arc<reth_nippy_jar::DataReader>,
     csoff_reader: Option<ChangesetOffsetReader>,
+    /// The changeset offsets of a finalized, buried segment, read once when
+    /// [`set_cache_changeset_offsets`] is on.
+    csoff_cache: Option<Box<[ChangesetOffset]>>,
 }
 
 impl LoadedJar {
@@ -38,9 +149,16 @@ impl LoadedJar {
             Ok(data_reader) => {
                 let mmap_handle = Arc::new(data_reader);
 
+                let mut csoff_cache = None;
                 let csoff_reader = if jar.user_header().segment().is_change_based() {
                     let csoff_path = jar.data_path().with_extension("csoff");
                     let len = jar.user_header().changeset_offsets_len();
+                    if CACHE_CHANGESET_OFFSETS.load(Ordering::Relaxed) &&
+                        is_finalized(jar.user_header()) &&
+                        is_buried(jar.user_header(), jar.data_path())
+                    {
+                        csoff_cache = load_changeset_offsets(&csoff_path, len);
+                    }
                     match ChangesetOffsetReader::new(&csoff_path, len) {
                         Ok(reader) => Some(reader),
                         Err(err) if err.kind() == io::ErrorKind::NotFound && len == 0 => None,
@@ -50,7 +168,7 @@ impl LoadedJar {
                     None
                 };
 
-                Ok(Self { jar, mmap_handle, csoff_reader })
+                Ok(Self { jar, mmap_handle, csoff_reader, csoff_cache })
             }
             Err(e) => Err(ProviderError::other(e)),
         }
@@ -73,6 +191,11 @@ impl LoadedJar {
     /// Returns a reference to the cached changeset offset reader.
     const fn csoff_reader(&self) -> Option<&ChangesetOffsetReader> {
         self.csoff_reader.as_ref()
+    }
+
+    /// Returns the changeset offsets held in memory, if any.
+    fn csoff_cache(&self) -> Option<&[ChangesetOffset]> {
+        self.csoff_cache.as_deref()
     }
 }
 
@@ -1519,5 +1642,93 @@ mod tests {
             assert_eq!(provider.header_by_number(1).unwrap(), None);
             assert_eq!(provider.block_hash(1).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn test_changeset_offsets_in_memory_match_sidecar() {
+        let (static_dir, _) = create_test_static_files_dir();
+        // Three finalized segments and a partial one. A finalized segment is buried once the
+        // segment two fixed ranges later exists: 0..=9 and 10..=19 here.
+        let blocks_per_file = 10;
+        let blocks = 35;
+        {
+            let sf_rw: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_write(&static_dir)
+                    .with_blocks_per_file(blocks_per_file)
+                    .build()
+                    .expect("failed to create static file provider");
+            let mut writer = sf_rw.latest_writer(StaticFileSegment::AccountChangeSets).unwrap();
+            for block_num in 0..blocks {
+                let changeset = (0..block_num % 4 + 1)
+                    .map(|i| {
+                        let mut address = Address::ZERO;
+                        address.0[0] = block_num as u8;
+                        address.0[1] = i as u8;
+                        AccountBeforeTx { address, info: None }
+                    })
+                    .collect();
+                writer.append_account_changeset(changeset, block_num).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+
+        let read_all = || {
+            let sf_ro: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_only(&static_dir)
+                    .with_blocks_per_file(blocks_per_file)
+                    .build()
+                    .expect("failed to create static file provider");
+            let changesets = (0..blocks + 2)
+                .map(|block| sf_ro.account_block_changeset(block).unwrap())
+                .collect::<Vec<_>>();
+            let offsets = (0..blocks)
+                .step_by(blocks_per_file as usize)
+                .map(|block| {
+                    sf_ro
+                        .get_segment_provider_for_block(
+                            StaticFileSegment::AccountChangeSets,
+                            block,
+                            None,
+                        )
+                        .unwrap()
+                        .read_changeset_offsets()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            (changesets, offsets)
+        };
+
+        set_cache_changeset_offsets(false);
+        let from_sidecar = read_all();
+        count_cached_changeset_offset_reads(true);
+        let before = cached_changeset_offset_reads();
+        set_cache_changeset_offsets(true);
+        let from_memory = read_all();
+        set_cache_changeset_offsets(false);
+        count_cached_changeset_offset_reads(false);
+        let served = cached_changeset_offset_reads() - before;
+
+        assert_eq!(from_memory, from_sidecar);
+        assert_eq!(from_sidecar.0[3].len(), 4);
+        assert!(served >= 20, "the buried segments' offsets should come from memory: {served}");
+    }
+
+    #[test]
+    fn test_load_changeset_offsets_needs_exactly_the_committed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment.csoff");
+        let offsets = [ChangesetOffset::new(0, 2), ChangesetOffset::new(2, 1)];
+        let bytes = offsets
+            .iter()
+            .flat_map(|o| [o.offset().to_le_bytes(), o.num_changes().to_le_bytes()].concat())
+            .collect::<Vec<_>>();
+        fs::write(&path, bytes).unwrap();
+
+        assert_eq!(load_changeset_offsets(&path, 2).as_deref(), Some(&offsets[..]));
+        // More records than committed: appends (or a deferred truncation) are pending.
+        assert_eq!(load_changeset_offsets(&path, 1), None);
+        // Fewer records than committed: the sidecar is damaged or being healed.
+        assert_eq!(load_changeset_offsets(&path, 3), None);
+        assert_eq!(load_changeset_offsets(&dir.path().join("missing.csoff"), 0), None);
     }
 }

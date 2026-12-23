@@ -111,6 +111,12 @@ impl<'a, N: NodePrimitives> StaticFileJarProvider<'a, N> {
             return Ok(None);
         };
 
+        // The same record from memory; `None` past the header's length, as the reader.
+        if let Some(cached) = self.jar.value().csoff_cache() {
+            super::note_cached_read();
+            return Ok(usize::try_from(index).ok().and_then(|i| cached.get(i)).cloned());
+        }
+
         if let Some(reader) = self.jar.value().csoff_reader() {
             reader.get(index).map_err(ProviderError::other)
         } else {
@@ -132,6 +138,11 @@ impl<'a, N: NodePrimitives> StaticFileJarProvider<'a, N> {
         let len = header.changeset_offsets_len();
         if len == 0 {
             return Ok(Some(Vec::new()));
+        }
+
+        // The cached offsets are exactly the header's `len` records.
+        if let Some(cached) = self.jar.value().csoff_cache() {
+            return Ok(Some(cached.to_vec()));
         }
 
         if let Some(reader) = self.jar.value().csoff_reader() {
