@@ -1,0 +1,219 @@
+name: Unisyn
+
+# The fork's own tests. Unisyn is a reth release tag plus a --no-ff merge of each branch carrying
+# one change for a future pull request to paradigmxyz/reth, then this commit. On every push of
+# Unisyn, Unisyn and each commit it merged (the second parent of each "Merge <branch> into
+# Unisyn", the latest one per branch) are tested alone, so each branch is tested as Unisyn holds
+# it, and no other branch of the fork is. Test fails first: a test a merged branch names in a
+# `Red: <package> <test path>` trailer must fail at that commit (red-first below).
+#
+# Each ref gets reth-provider's tests (nextest, as upstream's unit.yml) and a check of the whole
+# workspace on the MSRV, and upstream's lint.yml formatting and clippy on its pinned nightly.
+#
+# A manual run tests the ref it is started on, as a push of it would. GitHub offers it only once
+# this workflow is on the fork's default branch.
+on:
+  push:
+    branches: [Unisyn]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unisyn-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Test builds don't need debuginfo; dropping it shrinks link output ~3.5x (as unit.yml).
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # The reth release Unisyn is based on: v2.12.1. Update it with Unisyn's base.
+  UNISYN_BASE: 749867fecaafa39bdc1b176976df0cee2c8f8f37
+
+jobs:
+  refs:
+    name: Refs to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      refs: ${{ steps.list.outputs.refs }}
+      reds: ${{ steps.reds.outputs.reds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merges' history, without trees or blobs.
+          fetch-depth: 0
+          filter: tree:0
+      - id: list
+        run: |
+          set -euo pipefail
+          refs=$(jq -cn --arg name "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '[{name: $name, sha: $sha}]')
+          if [ "$GITHUB_REF" = refs/heads/Unisyn ]; then
+            seen=""
+            while read -r merge subject; do
+              name=${subject#Merge }
+              name=${name% into Unisyn}
+              # The latest merge of a branch is the one Unisyn holds.
+              if grep -qxF -- "$name" <<<"$seen"; then continue; fi
+              seen+=$'\n'"$name"
+              sha=$(git rev-parse "$merge^2")
+              refs=$(jq -c --arg name "$name" --arg sha "$sha" '. + [{name: $name, sha: $sha}]' <<<"$refs")
+            done < <(git log --first-parent --merges --format='%H %s' HEAD | grep -E '^[0-9a-f]+ Merge .+ into Unisyn$')
+          fi
+          echo "refs=$refs" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "testing \(.name) at \(.sha)"' <<<"$refs"
+      # Test fails first: the commits of each merged branch (from UNISYN_BASE) whose
+      # `Red: <package> <test path>` trailers name tests that must fail there, before the change.
+      - id: reds
+        run: |
+          set -euo pipefail
+          reds='[]'
+          if [ "$GITHUB_REF" = refs/heads/Unisyn ]; then
+            reds=$(git log --first-parent --merges --format='%H %s' HEAD | grep -E '^[0-9a-f]+ Merge .+ into Unisyn$' |
+              while read -r merge subject; do
+                name=${subject#Merge }; name=${name% into Unisyn}
+                for c in $(git rev-list --reverse "$UNISYN_BASE..$merge^2"); do
+                  git log -1 --format='%(trailers:key=Red,valueonly,unfold)' "$c" | sed '/^$/d' |
+                    while read -r pkg test; do
+                      jq -nc --arg name "$name" --arg sha "$c" --arg pkg "$pkg" --arg test "$test" \
+                        '{name: $name, sha: $sha, pkg: $pkg, test: $test}'
+                    done
+                done
+              done | jq -sc 'unique_by(.sha + .test)')
+          fi
+          echo "reds=$reds" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "red first: \(.pkg) \(.test) at \(.sha) (\(.name))"' <<<"$reds"
+
+  provider:
+    needs: refs
+    name: "reth-provider + workspace check: ${{ matrix.ref.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.refs) }}
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref.sha }}
+          persist-credentials: false
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - run: .github/scripts/install_llvm.sh ubuntu
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: "1.100.0" # reth v2.12.1's rust-version, the toolchain tested locally
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache for every ref, as they share nearly all their dependencies; only Unisyn's
+          # own run saves it.
+          shared-key: unisyn-provider
+          save-if: ${{ github.ref == 'refs/heads/Unisyn' && matrix.ref.name == 'Unisyn' }}
+          cache-bin: false
+      - name: Install nextest
+        uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          tool: nextest@0.9.140
+          checksum: true
+          fallback: none
+      - name: cargo nextest run -p reth-provider --all-features
+        run: cargo nextest run --locked --no-fail-fast -p reth-provider --all-features
+      - name: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
+
+  lint:
+    needs: refs
+    name: "fmt + clippy (nightly): ${{ matrix.ref.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.refs) }}
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref.sha }}
+          persist-credentials: false
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - run: .github/scripts/install_llvm.sh ubuntu
+      # The nightly upstream's lint.yml lints with (it formats with the latest nightly).
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: nightly-2026-11-18
+          components: clippy, rustfmt
+      # Only the files the fork changes: the release's own files follow upstream's formatting at
+      # release time (the latest nightly then), which this pinned nightly may disagree with.
+      - name: rustfmt --check on the files changed since the release
+        run: |
+          git fetch --quiet --depth=1 origin "$UNISYN_BASE"
+          mapfile -t files < <(git diff --name-only --diff-filter=AM "$UNISYN_BASE" HEAD -- '*.rs')
+          if [ "${#files[@]}" -eq 0 ]; then echo "no Rust file changed since the release"; exit 0; fi
+          printf 'checking %s\n' "${files[@]}"
+          rustfmt --check --edition 2024 --config skip_children=true "${files[@]}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: unisyn-lint
+          save-if: ${{ github.ref == 'refs/heads/Unisyn' && matrix.ref.name == 'Unisyn' }}
+          cache-bin: false
+      - name: cargo clippy --workspace --all-features (as upstream's lint.yml)
+        if: success() || failure()
+        run: cargo clippy --workspace --lib --examples --tests --benches --all-features --locked
+        env:
+          RUSTFLAGS: -D warnings
+
+  red-first:
+    needs: refs
+    if: needs.refs.outputs.reds != '[]'
+    name: "test fails first: ${{ matrix.red.name }} ${{ matrix.red.test }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        red: ${{ fromJSON(needs.refs.outputs.reds) }}
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.red.sha }}
+          persist-credentials: false
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - run: .github/scripts/install_llvm.sh ubuntu
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: unisyn-provider
+          save-if: false
+          cache-bin: false
+      - name: Install nextest
+        uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          tool: nextest@0.9.140
+          checksum: true
+          fallback: none
+      # exit 100: the test built and failed (red); 0 (it passes) or anything else (it did not
+      # build, or no test matched: --no-tests=fail) does not prove the change
+      - name: The named test fails at its test commit
+        env:
+          PKG: ${{ matrix.red.pkg }}
+          TEST: ${{ matrix.red.test }}
+        run: |
+          rc=0
+          cargo nextest run --locked --no-tests=fail -p "$PKG" --all-features -E "test(=$TEST)" || rc=$?
+          if [ "$rc" -eq 100 ]; then echo "RED as expected: $PKG $TEST"; exit 0; fi
+          echo "::error::$PKG $TEST exits $rc at its test commit, not 100 (a failing test)"; exit 1
