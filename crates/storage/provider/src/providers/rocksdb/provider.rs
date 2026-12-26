@@ -379,8 +379,9 @@ impl RocksDBBuilder {
     /// [`Cache`] is re-exported as [`RocksDBCache`](crate::providers::RocksDBCache), so a caller
     /// needs no `rocksdb` dependency of its own. A later [`Self::with_block_cache_size`] (or
     /// [`Self::with_block_cache_size_opt`] with a size) replaces this cache with a new LRU one.
-    pub fn with_block_cache(self, _cache: Cache) -> Self {
-        todo!("the next commit sets the builder's block cache")
+    pub fn with_block_cache(mut self, cache: Cache) -> Self {
+        self.block_cache = cache;
+        self
     }
 
     /// Sets a custom block cache size if provided, otherwise keeps the current cache.
