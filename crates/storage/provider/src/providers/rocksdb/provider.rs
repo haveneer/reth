@@ -369,6 +369,21 @@ impl RocksDBBuilder {
         self
     }
 
+    /// Sets the block cache shared by every column family.
+    ///
+    /// [`Self::with_block_cache_size`] always builds an LRU cache, whose lookups take a shard
+    /// mutex and stop scaling with many concurrent readers. This lets the caller pass any cache,
+    /// e.g. [`Cache::new_hyper_clock_cache`], whose lookups take no lock. The cache changes how
+    /// fast blocks are found, never what is read.
+    ///
+    /// [`Cache`] is re-exported as [`RocksDBCache`](crate::providers::RocksDBCache), so a caller
+    /// needs no `rocksdb` dependency of its own. A later [`Self::with_block_cache_size`] (or
+    /// [`Self::with_block_cache_size_opt`] with a size) replaces this cache with a new LRU one.
+    pub fn with_block_cache(mut self, cache: Cache) -> Self {
+        self.block_cache = cache;
+        self
+    }
+
     /// Sets a custom block cache size if provided, otherwise keeps the current cache.
     pub fn with_block_cache_size_opt(self, capacity_bytes: Option<usize>) -> Self {
         if let Some(capacity_bytes) = capacity_bytes {
@@ -3590,6 +3605,45 @@ mod tests {
 
         assert!(options.get_ticker_count(Ticker::NumberKeysRead) > 0);
         assert_eq!(options.get_histogram_data(Histogram::DbGet).count(), 0);
+    }
+
+    /// Writes 100 values, flushes them to an SST file and reads them back through `builder`'s
+    /// block cache (memtable reads do not use it).
+    fn read_through_block_cache(builder: RocksDBBuilder) {
+        let provider = builder.with_table::<TestTable>().build().unwrap();
+        let value = vec![42u8; 1000];
+        for i in 0..100 {
+            provider.put::<TestTable>(i, &value).unwrap();
+        }
+        provider.flush(&[TestTable::NAME]).unwrap();
+        for i in 0..100 {
+            assert_eq!(provider.get::<TestTable>(i).unwrap(), Some(value.clone()));
+        }
+    }
+
+    #[test]
+    fn test_with_block_cache_uses_the_given_cache() {
+        let temp_dir = TempDir::new().unwrap();
+        let cache = crate::providers::RocksDBCache::new_hyper_clock_cache(8 * 1024 * 1024, 0);
+        // An empty clock cache already reports the memory of its table.
+        let empty = cache.get_usage();
+        read_through_block_cache(
+            RocksDBBuilder::new(temp_dir.path()).with_block_cache(cache.clone()),
+        );
+        assert!(cache.get_usage() > empty, "the given cache should hold the blocks read");
+    }
+
+    #[test]
+    fn test_later_block_cache_size_replaces_the_given_cache() {
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Cache::new_hyper_clock_cache(8 * 1024 * 1024, 0);
+        let empty = cache.get_usage();
+        read_through_block_cache(
+            RocksDBBuilder::new(temp_dir.path())
+                .with_block_cache(cache.clone())
+                .with_block_cache_size_opt(Some(8 * 1024 * 1024)),
+        );
+        assert_eq!(cache.get_usage(), empty, "the replaced cache should hold nothing");
     }
 
     #[test]

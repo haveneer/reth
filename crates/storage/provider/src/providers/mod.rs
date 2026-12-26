@@ -29,7 +29,7 @@ pub(crate) mod rocksdb;
 
 pub use rocksdb::{
     OwnedRocksReadSnapshot, PruneShardOutcome, PrunedIndices, RocksDBBatch, RocksDBBuilder,
-    RocksDBIter, RocksDBProvider, RocksDBRawIter, RocksDBStats, RocksDBTableStats,
+    RocksDBCache, RocksDBIter, RocksDBProvider, RocksDBRawIter, RocksDBStats, RocksDBTableStats,
     RocksReadSnapshot, RocksTx,
 };
 
